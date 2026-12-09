@@ -1,10 +1,14 @@
 use std::collections::HashMap;
+use std::path::Path;
 #[cfg(any(windows, test))]
 use std::time::Duration;
 
 use codex_exec_server_protocol::JSONRPCErrorError;
+use codex_protocol::permissions::FileSystemPath;
+use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_sandboxing::SandboxCommand;
 use codex_sandboxing::SandboxExecRequest;
+use codex_sandboxing::SandboxExecutables;
 use codex_sandboxing::SandboxManager;
 use codex_sandboxing::SandboxTransformRequest;
 use codex_utils_path_uri::PathUri;
@@ -74,7 +78,7 @@ impl FileSystemSandboxRunner {
         sandbox: &FileSystemSandboxContext,
     ) -> Result<SandboxExecRequest, JSONRPCErrorError> {
         let command = self.sandbox_command(sandbox)?;
-        crate::run_integrity_checks(&command).await;
+        crate::run_integrity_checks((&command).into()).await;
         Ok(command)
     }
 
@@ -88,16 +92,6 @@ impl FileSystemSandboxRunner {
         sandbox: &FileSystemSandboxContext,
     ) -> Result<SandboxExecRequest, JSONRPCErrorError> {
         let helper = &self.runtime_paths.codex_self_exe;
-        let mut helper_readable_paths = Vec::new();
-        if !sandbox.use_legacy_landlock {
-            helper_readable_paths.push(helper.clone());
-            if let Some(linux_helper) = &self.runtime_paths.codex_linux_sandbox_exe
-                && linux_helper != helper
-            {
-                helper_readable_paths.push(linux_helper.clone());
-            }
-        }
-
         let sandbox_manager = SandboxManager::for_file_system_helpers()
             .with_linux_sandbox_pid_namespace(self.runtime_paths.linux_sandbox_pid_namespace);
         #[cfg(target_os = "macos")]
@@ -115,11 +109,47 @@ impl FileSystemSandboxRunner {
             .ancestors()
             .last()
             .ok_or_else(|| invalid_request("filesystem sandbox cwd has no root".to_string()))?;
+        // The Linux binder freezes :tmpdir into the policy before the helper starts at /.
+        // Resolve against the executor's current cwd, just as environment/info does.
+        let tmpdir_rule = FileSystemPath::Special {
+            value: FileSystemSpecialPath::Tmpdir,
+        };
+        let mut policy_env = self.helper_env.clone();
+        let original_tmpdir = if cfg!(target_os = "linux")
+            && let Some(tmpdir) = policy_env.get_mut("TMPDIR")
+            && !tmpdir.is_empty()
+            && Path::new(tmpdir).is_relative()
+            && sandbox
+                .permissions
+                .file_system_sandbox_policy()
+                .entries
+                .iter()
+                .any(|entry| entry.path == tmpdir_rule)
+        {
+            let directories = crate::EnvironmentInfo::local_temporary_directories();
+            if let Some(expected) = &sandbox.temporary_directories
+                && *expected != directories
+            {
+                return Err(invalid_request(
+                    "temporary directories do not match the executor".into(),
+                ));
+            }
+            let resolved = directories
+                .first()
+                .and_then(|uri| uri.to_abs_path().ok())
+                .and_then(|path| path.as_path().to_str().map(str::to_owned))
+                .ok_or_else(|| {
+                    invalid_request("cannot resolve relative TMPDIR on the executor".into())
+                })?;
+            Some(std::mem::replace(tmpdir, resolved))
+        } else {
+            None
+        };
         let command = SandboxCommand {
             program: helper.as_os_str().to_owned(),
             args: vec![CODEX_FS_HELPER_ARG1.to_string()],
             cwd: PathUri::from_abs_path(&helper_cwd),
-            env: self.helper_env.clone(),
+            env: policy_env,
             managed_network: None,
             additional_permissions: None,
         };
@@ -128,16 +158,13 @@ impl FileSystemSandboxRunner {
                 command,
                 permissions: &sandbox.permissions,
                 workspace_roots: Some(&sandbox.workspace_roots),
-                runtime_readable_paths: &helper_readable_paths,
                 selection,
-                enforce_managed_network: false,
-                network: None,
-                environment_id: None,
+                network: Default::default(),
                 sandbox_policy_cwd: &sandbox.cwd,
-                sandbox_exe: if cfg!(windows) {
-                    Some(helper.as_path())
-                } else {
-                    self.runtime_paths.codex_linux_sandbox_exe.as_deref()
+                executables: SandboxExecutables::Executor {
+                    codex: helper,
+                    linux_sandbox: self.runtime_paths.codex_linux_sandbox_exe.as_ref(),
+                    arg0: None,
                 },
                 use_legacy_landlock: sandbox.use_legacy_landlock,
                 windows_sandbox_level,
@@ -151,10 +178,13 @@ impl FileSystemSandboxRunner {
                 }
                 err => invalid_request(format!("failed to prepare fs sandbox: {err}")),
             })?
-            .into_command_request();
+            .into_command_request()
+            .map_err(io_error)?;
+        // Only the policy uses the resolved path. Keep the helper's scratch directory unchanged.
+        if let Some(tmpdir) = original_tmpdir {
+            request.env.insert("TMPDIR".into(), tmpdir);
+        }
         request.sandbox_override = sandbox.sandbox_override;
-        let policy = request.permission_profile.file_system_sandbox_policy();
-        tracing::Span::current().record("permission_entries", policy.entries.len());
         Ok(request)
     }
 }
@@ -327,29 +357,24 @@ pub(crate) async fn wait_for_helper_output(
 }
 
 pub(crate) fn spawn_command(
-    SandboxExecRequest {
-        command: argv,
-        cwd,
-        mut env,
-        arg0,
-        ..
-    }: SandboxExecRequest,
+    request: SandboxExecRequest,
     stdin: ChildStdin,
 ) -> Result<Child, JSONRPCErrorError> {
-    let Some((program, args)) = argv.split_first() else {
+    let Some((program, args)) = request.program_and_args() else {
         return Err(invalid_request("fs sandbox command was empty".to_string()));
     };
     let mut command = Command::new(program);
+    command.args(args);
     #[cfg(unix)]
-    if let Some(arg0) = arg0 {
+    command.inherit_fds(request.attached_fds.as_slice());
+    #[cfg(unix)]
+    if let Some(arg0) = request.arg0 {
         command.arg0(arg0);
     }
-    #[cfg(not(unix))]
-    let _ = arg0;
-    command.args(args);
     // TODO(anp): Keep PathUri through the filesystem helper launch boundary.
-    let cwd = cwd.to_abs_path().map_err(io_error)?;
+    let cwd = request.cwd.to_abs_path().map_err(io_error)?;
     command.current_dir(cwd.as_path());
+    let mut env = request.env;
     env.retain(|name, _| !codex_protocol::shell_environment::is_non_inheritable_env_var(name));
     command.envs(env);
     command.stdin(stdin);
@@ -535,6 +560,32 @@ mod tests {
         assert_eq!(request.env.get(&path_key), Some(&path));
     }
 
+    #[test]
+    fn sandbox_command_rejects_non_native_policy_cwd() {
+        #[cfg(unix)]
+        let foreign_uri = "file://server/share/checkout";
+        #[cfg(windows)]
+        let foreign_uri = "file:///usr/local/checkout";
+        let cwd = PathUri::parse(foreign_uri).expect("valid foreign URI");
+        let sandbox = sandbox_context_with_cwd(&FileSystemSandboxPolicy::read_only(), cwd.clone());
+        let paths = ExecServerRuntimeOptions::new(
+            std::env::current_exe().expect("current executable"),
+            /*codex_linux_sandbox_exe*/ None,
+        )
+        .expect("runtime paths");
+
+        let error = FileSystemSandboxRunner::new(paths)
+            .sandbox_command(&sandbox)
+            .expect_err("non-native policy cwd should be rejected");
+        assert_eq!(
+            error,
+            crate::rpc::invalid_request(format!(
+                "'{cwd}' is invalid on '{}'",
+                std::env::consts::OS
+            ))
+        );
+    }
+
     /// Removing the selected directory must not change permission anchoring or prevent launch.
     #[test]
     fn sandbox_exec_request_uses_filesystem_root_and_preserves_policy_cwd() {
@@ -655,45 +706,113 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn helper_permissions_include_only_the_helper_executable() {
-        let codex_self_exe = std::env::current_exe().expect("current exe");
-        let codex_self_exe = codex_self_exe.canonicalize().expect("canonical helper");
-        let runtime_paths =
-            ExecServerRuntimeOptions::new(codex_self_exe, /*codex_linux_sandbox_exe*/ None)
-                .expect("runtime paths");
-        // :root covers the cwd's drive. The helper needs an exact read on its own drive.
-        let drive = if runtime_paths.codex_self_exe.as_path().starts_with(r"C:\") {
-            r"D:\"
-        } else {
-            r"C:\"
-        };
-        let cwd = AbsolutePathBuf::from_absolute_path(drive).expect("absolute cwd");
-        let parent = runtime_paths
-            .codex_self_exe
-            .parent()
-            .expect("current exe parent");
-        let sibling = parent.join("credentials.json");
+    fn windows_helper_binds_executable_and_workspace_grants() {
+        const CHILD: &str = "CODEX_TEST_WINDOWS_HELPER_GRANTS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Preparing the token wrapper persists capability SIDs under CODEX_HOME.
+            let home = tempfile::tempdir().expect("isolated Codex home");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "fs_sandbox::tests::windows_helper_binds_executable_and_workspace_grants",
+                ])
+                .env(CHILD, "1")
+                .env("CODEX_HOME", home.path())
+                .output()
+                .expect("run isolated Windows helper test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated helper test: {output:?}"
+            );
+            return;
+        }
 
-        let context = crate::FileSystemSandboxContext {
-            windows_sandbox_selection: codex_file_system::WindowsSandboxSelection::RestrictedToken,
-            ..sandbox_context_with_cwd(
-                &FileSystemSandboxPolicy::read_only(),
-                PathUri::from_abs_path(&cwd),
-            )
+        let workspace = tempfile::tempdir().expect("workspace");
+        let other = tempfile::tempdir().expect("other workspace");
+        let roots = [workspace.path(), other.path()].map(|path| {
+            AbsolutePathBuf::from_absolute_path(path.canonicalize().expect("canonical workspace"))
+                .expect("absolute workspace")
+        });
+        let drive = roots[0].ancestors().last().expect("workspace drive");
+        // An unused drive also avoids resolving a mapped drive back into the workspace.
+        let helper = ('D'..='Z')
+            .rev()
+            .map(|letter| std::path::PathBuf::from(format!(r"{letter}:\")))
+            .find(|root| !root.exists())
+            .expect("unused drive for the helper policy")
+            .join(r"codex-test-runtime\helper.exe");
+        let helper = AbsolutePathBuf::from_absolute_path(helper).expect("helper");
+        let helper_dir = helper.parent().expect("helper directory");
+        let runtime_paths = ExecServerRuntimeOptions::new(
+            helper.to_path_buf(),
+            /*codex_linux_sandbox_exe*/ None,
+        )
+        .expect("runtime paths");
+        let runner = FileSystemSandboxRunner {
+            runtime_paths,
+            helper_env: HashMap::new(),
         };
-        let request = FileSystemSandboxRunner::new(runtime_paths.clone())
-            .sandbox_command(&context)
-            .expect("sandbox command");
-        let policy = request.permission_profile.file_system_sandbox_policy();
-
-        assert!(
-            policy.can_read_local_path_with_cwd(
-                runtime_paths.codex_self_exe.as_path(),
-                cwd.as_path(),
-            )
-        );
-        assert!(!policy.can_read_local_path_with_cwd(parent.as_path(), cwd.as_path()));
-        assert!(!policy.can_read_local_path_with_cwd(sibling.as_path(), cwd.as_path()));
+        let policy = restricted_policy(vec![
+            special_entry(FileSystemSpecialPath::Root, FileSystemAccessMode::Read),
+            special_entry(
+                FileSystemSpecialPath::project_roots(/*subpath*/ None),
+                FileSystemAccessMode::Write,
+            ),
+        ]);
+        for (grants, policy_cwd, wrapper_roots, writable) in [
+            (&roots[..], &roots[0], &roots[..], [true, true]),
+            // The wrapper encodes the command's drive root when no write roots were granted.
+            (
+                &roots[..0],
+                &roots[0],
+                std::slice::from_ref(&drive),
+                [false, false],
+            ),
+            (&roots[1..], &roots[1], &roots[1..], [false, true]),
+        ] {
+            let sandbox = crate::FileSystemSandboxContext {
+                workspace_roots: grants.iter().map(PathUri::from_abs_path).collect(),
+                windows_sandbox_selection:
+                    codex_file_system::WindowsSandboxSelection::RestrictedToken,
+                ..sandbox_context_with_cwd(&policy, PathUri::from_abs_path(policy_cwd))
+            };
+            let request = runner
+                .sandbox_command(&sandbox)
+                .expect("prepare Windows helper");
+            let args = &request.command;
+            assert_eq!(
+                args.windows(2)
+                    .filter(|pair| pair[0] == "--workspace-root")
+                    .map(|pair| std::path::Path::new(&pair[1]))
+                    .collect::<Vec<_>>(),
+                wrapper_roots
+                    .iter()
+                    .map(AbsolutePathBuf::as_path)
+                    .collect::<Vec<_>>()
+            );
+            let profile = args
+                .windows(2)
+                .find(|pair| pair[0] == "--permission-profile")
+                .expect("serialized helper policy");
+            let profile: PermissionProfile =
+                serde_json::from_str(&profile[1]).expect("helper policy");
+            let fs = profile.file_system_sandbox_policy();
+            assert_eq!(
+                roots
+                    .each_ref()
+                    .map(|root| fs.can_write_local_path_with_cwd(root, policy_cwd)),
+                writable
+            );
+            assert_eq!(
+                fs.resolve_access_for_local_path_with_cwd(&helper, policy_cwd),
+                FileSystemAccessMode::Read
+            );
+            assert!(!fs.can_read_local_path_with_cwd(&helper_dir, policy_cwd));
+            assert!(
+                !fs.can_read_local_path_with_cwd(&helper_dir.join("credentials.json"), policy_cwd)
+            );
+        }
     }
 
     #[cfg(unix)]

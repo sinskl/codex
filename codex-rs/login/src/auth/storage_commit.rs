@@ -58,9 +58,7 @@ impl CommittedStorage {
                 {
                     std::thread::sleep(Duration::from_millis(10))
                 }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock =>
-                {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "credential commit lock timed out",

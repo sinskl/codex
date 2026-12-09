@@ -132,18 +132,18 @@ async fn with_session_index_lock(
             .open(lock_path)?;
         let deadline = Instant::now() + Duration::from_secs(/*secs*/ 30);
         loop {
-            match file_lock.try_lock() {
+            match codex_file_lock::try_lock(&file_lock) {
                 Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(/*millis*/ 50));
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     return Err(std::io::Error::new(
                         ErrorKind::TimedOut,
                         "timed out waiting for the session index lock; another Codex process may be suspended on this or another host",
                     ));
                 }
-                Err(std::fs::TryLockError::Error(err)) => return Err(err),
+                Err(err) => return Err(err),
             }
         }
         update()

@@ -59,6 +59,8 @@ pub struct ElicitationReviewRequest {
     pub server_name: String,
     pub request_id: RequestId,
     pub elicitation: Elicitation,
+    /// W3C parent carried by the callback, kept separate from the approval payload.
+    pub traceparent: Option<String>,
 }
 
 pub trait ElicitationReviewer: Send + Sync {
@@ -275,9 +277,10 @@ impl ElicitationRequestRouter {
         &self,
         events: Option<Sender<Event>>,
         authority: &ElicitationAuthority,
-        server_name: String,
+        server_key: McpServerKey,
         request: ElicitationRequest,
     ) -> Result<ElicitationResponse> {
+        let server_name = server_key.name().to_owned();
         let Some(events) = events else {
             return Ok(ElicitationResponse {
                 action: ElicitationAction::Decline,
@@ -319,6 +322,7 @@ impl ElicitationRequestRouter {
             msg: EventMsg::ElicitationRequest(ElicitationRequestEvent {
                 turn_id: None,
                 server_name,
+                environment_id: server_key.scoped_environment_id().map(str::to_owned),
                 id: ProtocolRequestId::String(public_request_id),
                 request,
             }),
@@ -435,13 +439,14 @@ impl ElicitationRequestManager {
             .is_some_and(Value::is_object);
         let router = self.router.clone();
         let authority = self.authority.clone();
-        Box::new(move |id, elicitation| {
+        Box::new(move |id, mut elicitation| {
             let router = router.clone();
             let tx_event = tx_event.clone();
             let server_name = server_name.clone();
             let server_key = server_key.clone();
             let authority = authority.clone();
             async move {
+                let traceparent = elicitation.take_traceparent();
                 let authority = authority
                     .lock()
                     .ok()
@@ -536,6 +541,7 @@ impl ElicitationRequestManager {
                                     server_name,
                                     request_id: id,
                                     elicitation,
+                                    traceparent,
                                 })
                                 .await
                             {
@@ -615,6 +621,7 @@ impl ElicitationRequestManager {
                             server_name: server_name.clone(),
                             request_id: id.clone(),
                             elicitation: elicitation.clone(),
+                            traceparent,
                         };
                         if let Some(response) = reviewer.review(request).await? {
                             return Ok(response);
@@ -684,7 +691,7 @@ impl ElicitationRequestManager {
                     },
                 };
                 router
-                    .request_user_interaction(tx_event, &authority, server_name, request)
+                    .request_user_interaction(tx_event, &authority, server_key, request)
                     .await
             }
             .boxed()

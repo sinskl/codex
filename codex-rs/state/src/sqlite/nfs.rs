@@ -5,7 +5,6 @@ use super::SqliteConfig;
 use crate::NfsDbMigration;
 use crate::NfsDbMigrationOutcome;
 use anyhow::Context;
-use std::fs::TryLockError;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -26,10 +25,11 @@ pub(super) async fn prepare_database(
         match NfsDbMigration::lock(home) {
             Ok(migration) => break migration,
             Err(error)
-                if matches!(
-                    error.downcast_ref::<TryLockError>(),
-                    Some(TryLockError::WouldBlock)
-                ) && Instant::now() < deadline =>
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+                }) && Instant::now() < deadline =>
             {
                 tokio::time::sleep(Duration::from_millis(/*millis*/ 100)).await;
             }

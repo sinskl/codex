@@ -134,16 +134,13 @@ impl WriterLockCoordinator {
         Ok(file)
     }
 
-    fn wait_for_coordination(
-        try_lock: impl Fn() -> io::Result<()>,
-    ) -> io::Result<()> {
+    fn wait_for_coordination(try_lock: impl Fn() -> io::Result<()>) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(/*secs*/ 30);
         loop {
             match try_lock() {
                 Ok(()) => return Ok(()),
                 Err(err)
-                    if err.kind() == io::ErrorKind::WouldBlock
-                        && Instant::now() < deadline =>
+                    if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
                 {
                     std::thread::sleep(Duration::from_millis(/*millis*/ 50));
                 }

@@ -20,7 +20,6 @@ use serde_json::Map;
 use serde_json::Value;
 use std::fs;
 use std::fs::OpenOptions;
-use std::fs::TryLockError;
 use std::io;
 use std::path::PathBuf;
 
@@ -98,10 +97,10 @@ impl RemoteControlRequestProcessor {
                 .open(path.with_file_name("daemon.lock"))?;
             // The daemon may be waiting for this RPC during shutdown. Never wait
             // for it: a concurrent lifecycle operation wins over RPC persistence.
-            match lock.try_lock() {
+            match codex_file_lock::try_lock(&lock) {
                 Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Ok(()),
-                Err(TryLockError::Error(err)) => return Err(err),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(err) => return Err(err),
             }
             let mut settings: Map<String, Value> = match fs::read(&path) {
                 Ok(contents) => serde_json::from_slice(&contents)?,

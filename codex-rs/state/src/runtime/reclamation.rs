@@ -129,10 +129,10 @@ async fn try_ownership(home: &Path) -> std::io::Result<Option<File>> {
         .await?
         .into_std()
         .await;
-    match lock.try_lock() {
+    match codex_file_lock::try_lock(&lock) {
         Ok(()) => Ok(Some(lock)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(error)) => Err(error),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

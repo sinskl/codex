@@ -31,6 +31,8 @@ pub(crate) use tool_catalog::BindingCatalogRevision;
 pub use tool_catalog::tool_is_model_visible;
 
 use codex_config::McpServerAuth;
+use codex_connectors::AppsMcpConfig;
+use codex_connectors::ConnectorRuntimeIdentity;
 use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,6 +63,8 @@ use crate::rmcp_client::prepare_regular_mcp_tools_for_model;
 use crate::runtime::McpPublicationGate;
 use crate::runtime::McpRuntimeInput;
 use crate::runtime::McpStartupPolicy;
+use crate::sandbox_metadata;
+use crate::sandbox_metadata::SandboxState;
 use crate::server::McpServerConnectionIdentity;
 use crate::server::McpServerMetadata;
 use crate::tools::ToolFilter;
@@ -233,6 +237,13 @@ impl McpServerConnection {
             .as_ref()
             .is_some_and(|startup_trigger| !*startup_trigger.borrow())
     }
+
+    fn is_dormant_and_private(&self) -> bool {
+        self.startup_is_dormant()
+            && !self.client.cancel_token.is_cancelled()
+            && self.client.connection_slot.is_none()
+            && self.legacy_fallback.is_none()
+    }
 }
 
 impl Drop for McpServerConnection {
@@ -260,10 +271,11 @@ impl McpServerView {
             || self.connection.startup_is_dormant()
     }
 
-    fn cached_startup_tools(&self, fallback: Option<Vec<ToolInfo>>) -> Option<Vec<ToolInfo>> {
+    async fn cached_startup_tools(&self, fallback: Option<Vec<ToolInfo>>) -> Option<Vec<ToolInfo>> {
         self.connection
             .client
             .cached_tools_or(fallback)
+            .await
             .filter(|tools| self.accepts_cached_tools(tools))
     }
 
@@ -326,6 +338,7 @@ impl McpServerView {
 
     /// Publishes raw client tools with this view's policy, owner, and plugin attribution.
     /// Shared client catalogs stay unannotated so later views can reuse them safely.
+    #[tracing::instrument(name = "mcp.tools.prepare_for_model", skip_all)]
     fn prepare_tools_for_model(
         &self,
         tools: Vec<ToolInfo>,
@@ -372,7 +385,7 @@ pub(crate) struct McpConnectionSet {
     network_policy_metadata: Option<Arc<dyn NetworkPolicyMetadataProvider>>,
     servers: HashMap<McpServerKey, McpServerView>,
     pub(crate) event_stream_connection: Option<Arc<EventStreamConnectionSettings>>,
-    disabled_servers: Vec<String>,
+    disabled_servers: Vec<McpServerKey>,
     required_servers: Vec<McpServerKey>,
     optional_startup_deadline: OnceLock<tokio::time::Instant>,
     tool_plugin_context: Arc<ToolPluginContext>,
@@ -383,6 +396,15 @@ pub(crate) struct McpConnectionSet {
 }
 
 impl McpConnectionSet {
+    pub(crate) fn needs_request_auth_refresh(&self) -> bool {
+        self.servers.values().any(|view| {
+            view.connection
+                .identity
+                .as_ref()
+                .is_some_and(McpServerConnectionIdentity::needs_request_auth_refresh)
+        })
+    }
+
     fn server(&self, key: &McpServerKey) -> Option<&McpServerView> {
         self.servers.get(key)
     }
@@ -400,20 +422,6 @@ impl McpConnectionSet {
 
     fn server_by_name(&self, name: &str) -> Option<&McpServerView> {
         self.server(self.resolve_server_name(name)?)
-    }
-
-    /// Name-only status and resource APIs still describe the original first server.
-    fn legacy_servers(&self) -> impl Iterator<Item = (&str, &McpServerView)> {
-        self.servers
-            .iter()
-            .filter_map(|(key, view)| self.legacy_server_name(key).map(|name| (name, view)))
-    }
-
-    pub(crate) fn legacy_server_name<'a>(&'a self, key: &'a McpServerKey) -> Option<&'a str> {
-        match &self.config {
-            Some(config) => config.mcp_server_catalog.legacy_server_name(key),
-            None => Some(key.name()),
-        }
     }
 
     /// Creates an MCP connection manager. Threadless callers can pass no `tx_event`; startup
@@ -456,9 +464,9 @@ impl McpConnectionSet {
         let codex_home = config.codex_home.clone();
         let prefix_mcp_tool_names = config.prefix_mcp_tool_names;
         let non_prefixed_mcp_tool_servers = config.non_prefixed_mcp_tool_servers.clone();
-        let default_protocol_mode = config.protocol_mode;
+        let default_protocol_mode = config.client.protocol_mode;
         let host_owned_apps_protocol_mode = config.host_owned_apps_protocol_mode;
-        let client_elicitation_capability = config.client_elicitation_capability.clone();
+        let client_elicitation_capability = config.client.client_elicitation_capability.clone();
         let tool_plugin_context = crate::mcp::tool_plugin_context(&config);
         let auth = auth.as_ref();
         let mut servers = HashMap::new();
@@ -466,12 +474,7 @@ impl McpConnectionSet {
         let disabled_servers = mcp_servers
             .iter()
             .filter(|(_, server)| !server.enabled())
-            .filter_map(|(key, _)| {
-                config
-                    .mcp_server_catalog
-                    .legacy_server_name(key)
-                    .map(str::to_owned)
-            })
+            .map(|(key, _)| key.clone())
             .collect();
         let mut required_servers = mcp_servers
             .iter()
@@ -491,7 +494,7 @@ impl McpConnectionSet {
                     previous
                         .servers
                         .values()
-                        .any(|view| view.connection.client.ema_authority.is_some())
+                        .any(|view| view.connection.client.ema_auth.is_some())
                 })
             })
             .filter(|previous| {
@@ -530,11 +533,14 @@ impl McpConnectionSet {
             .into_iter()
             .filter(|(_, server)| server.enabled())
         {
-            let server = server.with_read_only_mcp_tools(config.requires_read_only_mcp_tools);
+            let server =
+                server.with_read_only_mcp_tools(config.client.requires_read_only_mcp_tools);
             let registration = config.mcp_server_catalog.server(&server_key);
             let server_name = registration
                 .map_or(server_key.name(), |server| server.name())
                 .to_owned();
+            // Name-only clients still route startup errors by server name; publish only that
+            // name's default registration.
             let report_startup = config
                 .mcp_server_catalog
                 .resolve_server_name(&server_name)
@@ -544,7 +550,7 @@ impl McpConnectionSet {
                 &server_name,
                 registration,
                 network_policy_metadata.is_some(),
-                &config.chatgpt_base_url,
+                &config.client.chatgpt_base_url,
             );
             let is_host_owned_codex_apps = registration.is_some_and(|server| {
                 server
@@ -621,11 +627,12 @@ impl McpConnectionSet {
                 McpServerTransportConfig::Stdio { .. } => false,
             };
             // Filtered catalogs must not read or populate an unrestricted shared cache.
+            // Shared Apps discovery does not include per-registration providers in its key.
             let eligible_for_apps_cache = is_host_owned_codex_apps
+                && server.request_hook().is_none()
+                && server.request_auth_provider().is_none()
                 && !server.requires_read_only_mcp_tools()
                 && should_share_codex_apps_tools_cache(&server_name, uses_env_bearer_token);
-            let shares_codex_apps_tools_cache =
-                eligible_for_apps_cache && codex_apps_tools_cache.shares_snapshot();
             let openai_runtime = runtime_auth.as_ref().filter(|_| {
                 !uses_env_bearer_token
                     && configured_config.is_local_environment()
@@ -637,13 +644,21 @@ impl McpConnectionSet {
                                 != codex_http_client::OpenAiDestination::Other)
             });
             let runtime_auth_mode = openai_runtime.map(|(_, mode)| *mode);
-            let codex_apps_tools_cache_context = shares_codex_apps_tools_cache.then(|| {
+            let apps_cache_context = || {
+                if !eligible_for_apps_cache || !codex_apps_tools_cache.is_enabled() {
+                    return None;
+                }
                 // Only equivalent discovery inputs may share executable Apps tools.
-                let mut transport = configured_config.transport.clone();
-                if let McpServerTransportConfig::StreamableHttp {
+                // Host providers get the server config separately and choose which
+                // headers to include in the cache key. Including a per-connection
+                // token here would prevent cache hits across threads.
+                let mut transport = codex_apps_tools_cache
+                    .shares_account_snapshot()
+                    .then(|| configured_config.transport.clone());
+                if let Some(McpServerTransportConfig::StreamableHttp {
                     http_headers: Some(headers),
                     ..
-                } = &mut transport
+                }) = &mut transport
                 {
                     // mcp_server_config_for_url in codex-rs/codex-mcp/src/mcp/mod.rs
                     // adds thread attribution that threadless discovery does not carry.
@@ -661,10 +676,17 @@ impl McpConnectionSet {
                         .collect::<std::collections::BTreeMap<_, _>>(),
                 ]);
                 scope.sort_all_objects();
-                codex_apps_tools_cache
-                    .context(codex_home.clone(), codex_apps_tools_cache_key.clone())
-                    .with_live_scope(scope.to_string())
-            });
+                codex_apps_tools_cache.context(
+                    ConnectorRuntimeIdentity {
+                        codex_home: codex_home.clone(),
+                        key: codex_apps_tools_cache_key.clone(),
+                    },
+                    Some(AppsMcpConfig {
+                        server: configured_config.clone(),
+                        client_scope: scope.to_string(),
+                    }),
+                )
+            };
             // The reserved Codex Apps registration follows the shared
             // AuthManager across refreshes. In the hosted-plugin path, this
             // is the ChatGPT /ps/mcp connection. User-configured MCP
@@ -676,22 +698,24 @@ impl McpConnectionSet {
             } else {
                 static_chatgpt_auth_provider.clone()
             };
-            // If Codex Apps has an env bearer token, that is its auth path. Do
-            // not also attach the ambient CodexAuth provider.
-            let runtime_auth_provider =
-                if server_name == CODEX_APPS_MCP_SERVER_NAME && uses_env_bearer_token {
-                    None
-                } else {
-                    chatgpt_auth_provider_for_server(&server, chatgpt_auth_provider).map(
-                        |provider| match (openai_runtime, auth) {
-                            (Some(runtime), Some(auth)) => {
-                                crate::auth::McpAuthProvider::runtime(runtime.clone(), auth.clone())
-                            }
-                            _ => crate::auth::McpAuthProvider::Credentials(provider),
-                        },
-                    )
-                };
-            let discover_local_stdio = config.discover_local_stdio
+            let runtime_auth_provider = if let Some(provider) = server.request_auth_provider() {
+                Some(crate::auth::McpAuthProvider::Credentials(Arc::new(
+                    provider.clone(),
+                )))
+            } else if server_name == CODEX_APPS_MCP_SERVER_NAME && uses_env_bearer_token {
+                // The configured bearer token supplies auth for this connection.
+                None
+            } else {
+                chatgpt_auth_provider_for_server(&server, chatgpt_auth_provider).map(|provider| {
+                    match (openai_runtime, auth) {
+                        (Some(runtime), Some(auth)) => {
+                            crate::auth::McpAuthProvider::runtime(runtime.clone(), auth.clone())
+                        }
+                        _ => crate::auth::McpAuthProvider::Credentials(provider),
+                    }
+                })
+            };
+            let discover_local_stdio = config.client.discover_local_stdio
                 && server.can_discover_local_stdio(&server_name, runtime_auth_provider.as_ref());
             let protocol_mode = if discover_local_stdio {
                 McpProtocolMode::DiscoverLocalStdio
@@ -738,7 +762,9 @@ impl McpConnectionSet {
                 McpServerTransportConfig::Stdio { .. } => server.stdio_protocol_mode(protocol_mode),
             };
             let mut tool_catalog_cache_context = LazyCell::new(|| {
-                if server_name == CODEX_APPS_MCP_SERVER_NAME
+                if server.request_hook().is_some()
+                    || server.request_auth_provider().is_some()
+                    || server_name == CODEX_APPS_MCP_SERVER_NAME
                     || server.requires_read_only_mcp_tools()
                     || matches!(configured_config.auth, McpServerAuth::EmaAuth)
                 {
@@ -759,7 +785,7 @@ impl McpConnectionSet {
                     (&client_elicitation_capability, &client_mcp_extensions),
                     Some((&connection_identity, cache_mode, server.is_agent_plugin())),
                 )?;
-                context.track_tool_list_changes = config.mcp_tool_list_changed;
+                context.track_tool_list_changes = config.client.mcp_tool_list_changed;
                 context.before_stdio_discovery =
                     expected_protocol_mode == Some(McpProtocolMode::DiscoverLocalStdio);
                 Some(context)
@@ -790,43 +816,58 @@ impl McpConnectionSet {
                     && protocol_mode != McpProtocolMode::Legacy
                     && (auth.is_none() || auth_manager.is_some())
             });
-            if matches!(configured_config.auth, McpServerAuth::EmaAuth) && existing_ema.is_some() {
-                if let Some(previous_view) = existing_ema
-                    .filter(|_| elicitation_previous.is_some())
-                    .and_then(|previous| previous.servers.get(&server_key))
+            let connection_auth = if !uses_ema_auth {
+                if matches!(configured_config.auth, McpServerAuth::EmaAuth)
+                    && existing_ema.is_some()
                 {
-                    let connection = &previous_view.connection;
-                    let authority_is_current = || {
-                        connection
-                            .client
-                            .ema_authority
-                            .as_ref()
-                            .is_some_and(|authority| authority.check_new_request().is_ok())
-                    };
-                    let same_identity = connection.identity.as_ref() == Some(&connection_identity)
-                        && previous_view.catalog_item_limit == catalog_item_limit
-                        && previous_view.protocol_mode == protocol_mode;
-                    let pending = same_identity
-                        && !connection.client.startup_complete.load(Ordering::Acquire)
-                        && connection.startup_timeout == startup_timeout
-                        && !connection.startup_is_dormant()
-                        && !connection.client.cancel_token.is_cancelled();
-                    let ready = same_identity
-                        && !pending
-                        && connection
-                            .reusable_client(&connection_identity)
-                            .await
-                            .is_some_and(|client| {
-                                expected_protocol_mode == Some(client.client.protocol_mode())
-                            });
-                    if authority_is_current() && (pending || ready) {
+                    continue;
+                }
+                None
+            } else if let Some(previous) = existing_ema {
+                // Refresh can only recreate an already admitted registration under
+                // its original account and grant when local storage policy changes.
+                let Some(previous_view) = previous.servers.get(&server_key) else {
+                    continue;
+                };
+                let connection = &previous_view.connection;
+                let Some(auth) = &connection.client.ema_auth else {
+                    continue;
+                };
+                if elicitation_previous.is_none()
+                    || connection.identity.as_ref() != Some(&connection_identity)
+                    || previous_view.catalog_item_limit != catalog_item_limit
+                    || previous_view.protocol_mode != protocol_mode
+                    || auth.authority.check_new_request().is_err()
+                {
+                    continue;
+                }
+                let pending = !connection.client.startup_complete.load(Ordering::Acquire)
+                    && connection.startup_timeout == startup_timeout
+                    && !connection.startup_is_dormant()
+                    && !connection.client.cancel_token.is_cancelled();
+                let ready = !pending
+                    && connection
+                        .reusable_client(&connection_identity)
+                        .await
+                        .is_some_and(|client| {
+                            expected_protocol_mode == Some(client.client.protocol_mode())
+                        });
+                if let Some(replacement) = auth.for_storage_change(store_mode, ready) {
+                    Some(Ok(replacement))
+                } else {
+                    // Keep a failed disabled startup eligible for a later policy change.
+                    if pending
+                        || ready
+                        || auth.store_mode
+                            == codex_config::types::OAuthCredentialsStoreMode::Disabled
+                    {
                         servers.insert(
                             server_key.clone(),
                             McpServerView {
                                 connection: Arc::clone(connection),
                                 protocol_mode,
                                 startup_readiness: configured_config.startup_readiness,
-                                refresh_tool_list: config.mcp_tool_list_changed,
+                                refresh_tool_list: config.client.mcp_tool_list_changed,
                                 refresh_timeout: startup_timeout,
                                 metadata,
                                 tool_filter: configured_tool_filter,
@@ -834,7 +875,7 @@ impl McpConnectionSet {
                                 catalog_item_limit,
                             },
                         );
-                        if pending {
+                        if !ready {
                             let client = connection.client.clone();
                             eager_workers
                                 .push(async move { (server_key, client.client().await) }.boxed());
@@ -842,14 +883,18 @@ impl McpConnectionSet {
                             reused_ready.push(server_key);
                         }
                     }
+                    continue;
                 }
-                // Post-start publications may only retain the original EMA connection.
-                continue;
-            }
+            } else {
+                ema_auth.clone().map(|auth| {
+                    auth.map(|owner| crate::ema_auth::EmaConnectionAuth::new(owner, store_mode))
+                })
+            };
             let mut legacy_to_upgrade = None;
-            if let Some(previous_view) =
-                reusable_previous.and_then(|previous| previous.servers.get(&server_key))
-                && previous_view.refresh_tool_list == config.mcp_tool_list_changed
+            if !uses_ema_auth
+                && let Some(previous_view) =
+                    reusable_previous.and_then(|previous| previous.servers.get(&server_key))
+                && previous_view.refresh_tool_list == config.client.mcp_tool_list_changed
                 && (same_owner || !previous_view.connection.may_use_legacy_fallback())
             {
                 let connection = Arc::clone(&previous_view.connection);
@@ -902,7 +947,7 @@ impl McpConnectionSet {
                             connection,
                             protocol_mode,
                             startup_readiness: configured_config.startup_readiness,
-                            refresh_tool_list: config.mcp_tool_list_changed,
+                            refresh_tool_list: config.client.mcp_tool_list_changed,
                             refresh_timeout: startup_timeout,
                             metadata,
                             tool_filter: configured_tool_filter,
@@ -912,7 +957,7 @@ impl McpConnectionSet {
                     );
                     if let Some(error) = unchanged_auth_failure {
                         if report_startup {
-                            eager_starts.push(server_name.clone());
+                            eager_starts.push(server_key.clone());
                         }
                         let reason = connection_identity
                             .oauth_credentials()
@@ -938,7 +983,11 @@ impl McpConnectionSet {
                                         tx_event,
                                         McpStartupUpdateEvent {
                                             server: server_name.clone(),
+                                            environment_id: server_key
+                                                .scoped_environment_id()
+                                                .map(str::to_owned),
                                             status,
+                                            duration_ms: None,
                                         },
                                     )
                                     .await;
@@ -996,10 +1045,13 @@ impl McpConnectionSet {
                 } else {
                     (None, None)
                 };
+            let codex_apps_tools_cache_context = apps_cache_context();
+            let initial_measurement = Arc::new(OnceLock::new());
             let mut async_managed_client = AsyncManagedClient::new(
-                ema_auth.clone(),
+                connection_auth,
                 server_key.clone(),
                 startup_submit_id.clone(),
+                Arc::clone(&initial_measurement),
                 server,
                 store_mode,
                 keyring_backend_kind,
@@ -1055,7 +1107,7 @@ impl McpConnectionSet {
                     }),
                     protocol_mode,
                     startup_readiness: configured_config.startup_readiness,
-                    refresh_tool_list: config.mcp_tool_list_changed,
+                    refresh_tool_list: config.client.mcp_tool_list_changed,
                     refresh_timeout: startup_timeout,
                     metadata,
                     tool_filter: configured_tool_filter,
@@ -1067,7 +1119,7 @@ impl McpConnectionSet {
             let submit_id = startup_submit_id.clone();
 
             if !defer_startup && report_startup {
-                eager_starts.push(server_name.clone());
+                eager_starts.push(server_key.clone());
             }
             let startup = async move {
                 if let Some(mut startup_receiver) = startup_receiver
@@ -1084,7 +1136,9 @@ impl McpConnectionSet {
                         tx_event,
                         McpStartupUpdateEvent {
                             server: server_name.clone(),
+                            environment_id: server_key.scoped_environment_id().map(str::to_owned),
                             status: McpStartupStatus::Starting,
+                            duration_ms: None,
                         },
                     )
                     .await;
@@ -1154,12 +1208,17 @@ impl McpConnectionSet {
                         }
                     };
 
+                    let duration_ms = initial_measurement
+                        .get()
+                        .and_then(|measurement| measurement.duration_ms_for(&status));
                     let _ = emit_update(
                         submit_id.as_str(),
                         tx_event,
                         McpStartupUpdateEvent {
                             server: server_name.clone(),
+                            environment_id: server_key.scoped_environment_id().map(str::to_owned),
                             status,
+                            duration_ms,
                         },
                     )
                     .await;
@@ -1210,8 +1269,10 @@ impl McpConnectionSet {
                         startup_submit_id.as_str(),
                         tx_event,
                         McpStartupUpdateEvent {
-                            server,
+                            server: server.name().to_owned(),
+                            environment_id: server.scoped_environment_id().map(str::to_owned),
                             status: McpStartupStatus::Starting,
+                            duration_ms: None,
                         },
                     )
                     .await;
@@ -1228,17 +1289,20 @@ impl McpConnectionSet {
                     .map(str::to_owned)
             };
             if let Some(tx_event) = tx_event {
-                let mut summary = McpStartupCompleteEvent {
-                    ready: reused_ready.into_iter().filter_map(&legacy_name).collect(),
-                    ..Default::default()
-                };
-                for server_name in &summary.ready {
+                let mut summary = McpStartupCompleteEvent::default();
+                for key in reused_ready {
+                    let Some(server_name) = legacy_name(key.clone()) else {
+                        continue;
+                    };
+                    summary.ready.push(server_name);
                     let _ = emit_update(
                         startup_submit_id.as_str(),
                         &tx_event,
                         McpStartupUpdateEvent {
-                            server: server_name.clone(),
+                            server: key.name().to_owned(),
+                            environment_id: key.scoped_environment_id().map(str::to_owned),
                             status: McpStartupStatus::Ready,
+                            duration_ms: None,
                         },
                     )
                     .await;
@@ -1301,14 +1365,18 @@ impl McpConnectionSet {
             .is_some_and(|(left, right)| Arc::ptr_eq(&left.connection, &right.connection))
     }
 
-    pub(crate) async fn authentication_failed_servers(&self) -> Vec<McpServerKey> {
+    pub(crate) async fn authentication_failed_servers(
+        &self,
+        include: impl Fn(&McpServerKey) -> bool,
+    ) -> Vec<McpServerKey> {
         let mut failed_servers = Vec::new();
         for (server_name, view) in &self.servers {
-            if view
-                .connection
-                .client
-                .startup_complete
-                .load(Ordering::Acquire)
+            if include(server_name)
+                && view
+                    .connection
+                    .client
+                    .startup_complete
+                    .load(Ordering::Acquire)
                 && let Err(error) = view.connection.client().await
                 && error.is_authentication_required()
             {
@@ -1323,7 +1391,7 @@ impl McpConnectionSet {
         config: &crate::McpConfig,
     ) -> Vec<McpServerKey> {
         let mut candidates = Vec::new();
-        for server_name in self.authentication_failed_servers().await {
+        for server_name in self.authentication_failed_servers(|_| true).await {
             if let Some(view) = self.servers.get(&server_name)
                 && let Some(identity) = view.connection.identity.as_ref()
                 && let Some(server) = config.mcp_server_catalog.server(&server_name)
@@ -1408,6 +1476,21 @@ impl McpConnectionSet {
         }
     }
 
+    /// Older tool bindings can outlive a publication. Fence retired enterprise
+    /// transports so they cannot dispatch with a cached bearer.
+    pub(crate) fn revoke_retired_ema(&self, next: &Self) {
+        for (key, view) in &self.servers {
+            if let Some(auth) = &view.connection.client.ema_auth
+                && !next
+                    .servers
+                    .get(key)
+                    .is_some_and(|current| Arc::ptr_eq(&current.connection, &view.connection))
+            {
+                auth.authority.revoke();
+            }
+        }
+    }
+
     pub(crate) fn retire_shared_connections(&self) {
         for view in self.servers.values() {
             if let Some(slot) = &view.connection.client.connection_slot {
@@ -1468,12 +1551,40 @@ impl McpConnectionSet {
                 view.metadata.environment_id
             );
         }
-        if !view.tool_filter.allows(tool) {
-            return Err(anyhow!(
-                "tool '{tool}' is disabled for MCP server '{server}'"
-            ));
-        }
+        self.validate_tool_call(server_key, tool)?;
         Ok(server_key)
+    }
+
+    /// A private, configured local helper whose startup gate is still closed has no process.
+    pub(crate) fn is_dormant_private_stdio(&self, key: &McpServerKey) -> bool {
+        let view = &self.servers[key];
+        if !view.connection.is_dormant_and_private()
+            || view.protocol_mode != McpProtocolMode::Legacy
+        {
+            return false;
+        }
+        self.config
+            .as_ref()
+            .and_then(|config| config.mcp_server_catalog.server(key))
+            .is_some_and(|server| {
+                matches!(server.source(), McpServerSource::Config)
+                    && server.config().is_local_environment()
+                    && matches!(
+                        server.config().transport,
+                        McpServerTransportConfig::Stdio { .. }
+                    )
+            })
+    }
+
+    /// Validates an exact client target before startup or execution.
+    pub(crate) fn validate_tool_call(&self, server: &McpServerKey, tool: &str) -> Result<()> {
+        let view = self
+            .server(server)
+            .ok_or_else(|| anyhow!("unknown MCP server '{server}'"))?;
+        if !view.tool_filter.allows(tool) {
+            bail!("tool '{tool}' is disabled for MCP server '{server}'");
+        }
+        Ok(())
     }
 
     /// Invoke the tool indicated by the (server, tool) pair.
@@ -1487,24 +1598,27 @@ impl McpConnectionSet {
         requested_timeout: Option<Duration>,
         wait_for_server: bool,
     ) -> Result<CallToolResult> {
+        self.validate_tool_call(server_key, tool)?;
         let view = self
             .server(server_key)
             .ok_or_else(|| anyhow!("unknown MCP server '{server_key}'"))?;
-        if !view.tool_filter.allows(tool) {
-            bail!("tool '{tool}' is disabled for MCP server '{server_key}'");
-        }
         let client = if wait_for_server {
             view.connection
                 .client()
                 .await
+                .inspect_err(|_| tracing::error!(server = %server_key, tool = ?tool, "MCP tool call failed during startup"))
                 .context("failed to get client")?
         } else {
             let client = view
                 .connection
                 .client
                 .ready_client()
-                .ok_or_else(|| anyhow!("MCP server '{server_key}' is not connected"))?;
+                .ok_or_else(|| {
+                    tracing::error!(server = %server_key, tool = ?tool, "MCP tool call failed: server is not connected");
+                    anyhow!("MCP server '{server_key}' is not connected")
+                })?;
             if client.client.is_closed().await {
+                tracing::error!(server = %server_key, tool = ?tool, "MCP tool call failed: server is not connected");
                 bail!("MCP server '{server_key}' is not connected");
             }
             client
@@ -1516,9 +1630,39 @@ impl McpConnectionSet {
             }
             (server_timeout, requested_timeout) => server_timeout.or(requested_timeout),
         };
-        // Direct callers cannot supply host-owned entitlement metadata, even for unlisted tools.
-        if let Some(serde_json::Value::Object(meta)) = meta.as_mut() {
-            meta.remove(ENTITLEMENT_CONTEXT_KEY);
+        // Direct callers cannot set host-owned authority, even for unlisted tools.
+        if let Some(serde_json::Value::Object(metadata)) = meta.as_mut() {
+            metadata.remove(ENTITLEMENT_CONTEXT_KEY);
+            metadata.remove(sandbox_metadata::MCP_SANDBOX_STATE_CAPABILITY);
+            metadata.remove(sandbox_metadata::MCP_SANDBOX_STATE_META_CAPABILITY);
+            metadata.remove(sandbox_metadata::MCP_SANDBOX_LAUNCHER_META_KEY);
+        }
+        let environment_id = &view.metadata.environment_id;
+        let permission_profile = self
+            .config
+            .as_ref()
+            .and_then(|config| config.permission_profile_for_server(server_key));
+        if client.server_supports_sandbox_state_meta_capability
+            && let Some(config) = self.config.as_ref()
+            && let Some(permission_profile) = permission_profile
+            && let Some(sandbox_cwd) = config.environment_cwds.get(environment_id)
+        {
+            sandbox_metadata::augment_metadata(
+                &mut meta,
+                SandboxState {
+                    permission_profile: permission_profile.clone(),
+                    codex_linux_sandbox_exe: config.codex_linux_sandbox_exe.clone(),
+                    sandbox_cwd: sandbox_cwd.clone(),
+                    use_legacy_landlock: config.use_legacy_landlock,
+                    use_mxc: config
+                        .environment_use_mxc
+                        .get(environment_id)
+                        .copied()
+                        .unwrap_or(false),
+                },
+                sandbox_metadata::sandbox_codex_executable(config, server_key, environment_id)
+                    .await,
+            )?;
         }
         let result: rmcp::model::CallToolResult = client
             .call_tool(
@@ -1526,13 +1670,12 @@ impl McpConnectionSet {
                 arguments,
                 self.network_policy_meta_for_call(
                     &client,
-                    self.config
-                        .as_ref()
-                        .and_then(|config| config.permission_profile_for_server(server_key)),
-                    &view.metadata.environment_id,
+                    permission_profile,
+                    environment_id,
                     meta,
                 ),
                 effective_timeout,
+                || Ok(()),
             )
             .await
             .with_context(|| format!("tool call failed for `{server_key}/{tool}`"))?;
@@ -1543,9 +1686,10 @@ impl McpConnectionSet {
     /// Capabilities belong to the initialized connection, never a shared tool cache.
     pub(crate) fn list_available_server_capabilities(
         &self,
-        include_server: impl Fn(&str) -> bool,
-    ) -> HashMap<String, serde_json::Value> {
-        self.legacy_servers()
+        include_server: impl Fn(&McpServerKey) -> bool,
+    ) -> HashMap<McpServerKey, serde_json::Value> {
+        self.servers
+            .iter()
             .filter(|(name, _)| include_server(name))
             .filter_map(|(name, view)| {
                 view.connection
@@ -1566,13 +1710,10 @@ impl McpConnectionSet {
     /// connection-specific, so pending regular clients are awaited.
     pub(crate) async fn list_available_server_infos(
         &self,
-        include_server: impl Fn(&str) -> bool,
-    ) -> HashMap<String, McpServerInfo> {
+        include_server: impl Fn(&McpServerKey) -> bool,
+    ) -> HashMap<McpServerKey, McpServerInfo> {
         let mut server_infos = HashMap::new();
-        for (server_name, view) in self
-            .legacy_servers()
-            .filter(|(name, _)| include_server(name))
-        {
+        for (server_name, view) in self.servers.iter().filter(|(name, _)| include_server(name)) {
             let server_name = server_name.to_owned();
             let client = &view.connection.client;
             if !client.startup_complete.load(Ordering::Acquire)
