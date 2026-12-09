@@ -68,7 +68,7 @@ async fn reclaims_current_and_legacy_logs_with_independent_directory_locks() -> 
                 tokio::fs::metadata(legacy.logs_db_path()).await?.len(),
                 sizes[1]
             );
-            legacy_owner.unlock()?;
+            codex_file_lock::unlock(&legacy_owner)?;
         }
     }
     for pool in pools {

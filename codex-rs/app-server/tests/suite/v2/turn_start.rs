@@ -2590,7 +2590,7 @@ fn managed_network_sandbox_probe() -> Result<()> {
     )?;
     if let Some(signal) = std::env::var_os("CODEX_TEST_DISCONNECT_NETWORK_PROBE") {
         // The parent releases its lock after receiving the approval, or when the test exits.
-        std::fs::File::open(signal)?.lock_shared()?;
+        codex_file_lock::lock_shared(&std::fs::File::open(signal)?)?;
         return Ok(());
     }
     let mut response = String::new();

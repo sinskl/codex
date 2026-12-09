@@ -38,7 +38,7 @@ fn writer_locks_reject_competing_owners_and_release_their_files() {
                 .join(COORDINATION_LOCK_FILE),
         )
         .expect("open coordination");
-    opening.lock_shared().expect("another writer is opening");
+    codex_file_lock::lock_shared(&opening).expect("another writer is opening");
     let err = match secondary.acquire(thread_id) {
         Ok(_) => panic!("competing owner should fail"),
         Err(err) => err,
@@ -130,8 +130,8 @@ fn publication_skips_live_writers_and_keeps_coordination_locked() {
         .open(writer.directory.join(COORDINATION_LOCK_FILE))
         .unwrap();
     assert!(matches!(
-        coordination.try_lock(),
-        Err(fs::TryLockError::WouldBlock)
+        codex_file_lock::try_lock(&coordination),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
     ));
     let error = writer
         .acquire(ThreadId::default())
@@ -139,9 +139,7 @@ fn publication_skips_live_writers_and_keeps_coordination_locked() {
         .expect("coordination contention must return an error instead of hanging");
     assert_eq!(error.kind(), ErrorKind::TimedOut);
     drop(publication);
-    coordination
-        .try_lock()
-        .expect("publication releases coordination");
+    codex_file_lock::try_lock(&coordination).expect("publication releases coordination");
     drop(coordination);
     // An existing but unlocked file is also idle; file existence is not ownership.
     fs::File::create(writer.directory.join(format!("{thread_id}.lock"))).unwrap();

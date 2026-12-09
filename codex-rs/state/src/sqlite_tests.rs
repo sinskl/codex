@@ -148,8 +148,8 @@ async fn configured_log_directory_lock_is_shared_by_reader_and_writer_config_clo
             .with_local_logs_home(logs_home.clone());
         let clone = sqlite.clone();
         let cleanup_lock = std::fs::File::open(&logs_home)?;
-        cleanup_lock.try_lock()?;
-        cleanup_lock.unlock()?;
+        codex_file_lock::try_lock(&cleanup_lock)?;
+        codex_file_lock::unlock(&cleanup_lock)?;
 
         let pool = if read_only {
             sqlite
@@ -159,18 +159,18 @@ async fn configured_log_directory_lock_is_shared_by_reader_and_writer_config_clo
             sqlite.open_read_write_pool(&logs_path).await?
         };
         assert!(matches!(
-            cleanup_lock.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
+            codex_file_lock::try_lock(&cleanup_lock),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
         drop(sqlite);
         assert!(matches!(
-            cleanup_lock.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
+            codex_file_lock::try_lock(&cleanup_lock),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
 
         pool.close().await;
         drop(clone);
-        cleanup_lock.try_lock()?;
+        codex_file_lock::try_lock(&cleanup_lock)?;
     }
     Ok(())
 }

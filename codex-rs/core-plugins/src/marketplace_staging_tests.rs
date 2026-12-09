@@ -64,8 +64,8 @@ fn cleanup_preserves_live_process_and_reclaims_its_abandoned_checkout() -> Resul
     // a lock. Wait for inherited locks and release them before cleanup's try-locks.
     for name in [CLEANUP_LOCK, COORDINATION_LOCK] {
         let lock = open_lock(&tmp_root.join(name))?;
-        lock.lock()?;
-        lock.unlock()?;
+        codex_file_lock::lock(&lock)?;
+        codex_file_lock::unlock(&lock)?;
     }
     drop(
         crate::configure_trusted_git_repository(
@@ -127,8 +127,8 @@ fn cleanup_reclaims_unpublished_and_aged_legacy_clones() -> Result<()> {
         // Wait for both locks and explicitly release them before cleanup.
         for name in [CLEANUP_LOCK, COORDINATION_LOCK] {
             let lock = open_lock(&home.path().join(name))?;
-            lock.lock()?;
-            lock.unlock()?;
+            codex_file_lock::lock(&lock)?;
+            codex_file_lock::unlock(&lock)?;
         }
         remove_stale_staging_dirs(home.path(), now + age)?;
         assert!(!unpublished.exists());
@@ -189,7 +189,7 @@ fn cleanup_limits_each_pass_and_skips_contended_locks() -> Result<()> {
 
     for name in [CLEANUP_LOCK, COORDINATION_LOCK] {
         let lock = open_lock(&home.path().join(name))?;
-        lock.lock()?;
+        codex_file_lock::lock(&lock)?;
         cleanup_marketplace_staging(home.path());
         assert_eq!(fs::read_dir(&staging_root)?.count(), count);
         if name == CLEANUP_LOCK {
@@ -204,8 +204,8 @@ fn cleanup_limits_each_pass_and_skips_contended_locks() -> Result<()> {
         // Wait for both locks, then release them before testing the batch size.
         for name in [CLEANUP_LOCK, COORDINATION_LOCK] {
             let lock = open_lock(&home.path().join(name))?;
-            lock.lock()?;
-            lock.unlock()?;
+            codex_file_lock::lock(&lock)?;
+            codex_file_lock::unlock(&lock)?;
         }
         cleanup_marketplace_staging(home.path());
         assert_eq!(fs::read_dir(&staging_root)?.count(), remaining);

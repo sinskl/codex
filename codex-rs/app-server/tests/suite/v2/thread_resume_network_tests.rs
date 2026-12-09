@@ -153,7 +153,7 @@ allow_local_binding = true
         .context("test executable must be UTF-8")?;
     let probe_timeout = Duration::from_secs(/* secs */ 30);
     let disconnect_signal = NamedTempFile::new()?;
-    disconnect_signal.as_file().lock()?;
+    codex_file_lock::lock(disconnect_signal.as_file())?;
     for (call_id, host, expected_approvals) in [
         ("remembered-domain", "127.0.0.2", 0),
         ("new-domain", "127.0.0.3", 1),
@@ -247,7 +247,7 @@ allow_local_binding = true
                     if call_id == "new-domain" {
                         if withdrawn_request.is_none() {
                             withdrawn_request = Some(request_id);
-                            disconnect_signal.as_file().unlock()?;
+                            codex_file_lock::unlock(disconnect_signal.as_file())?;
                             continue;
                         }
                         assert!(sent_late_cancel, "old approval still visible");

@@ -82,8 +82,8 @@ fn write_lock_coordinates_with_existing_auth_lock() -> anyhow::Result<()> {
         .write(true)
         .open(home.path().join("auth.lock"))?;
     assert!(matches!(
-        other_writer.try_lock(),
-        Err(TryLockError::WouldBlock)
+        codex_file_lock::try_lock(&other_writer),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
     ));
     Ok(())
 }

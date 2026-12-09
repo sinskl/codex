@@ -1563,8 +1563,8 @@ PY"#
     // The child holds this lock until exit, including across the sandbox's PID namespace.
     let process_lock = fs::File::open(local_cwd.join("network-process-lock"))?;
     assert!(matches!(
-        process_lock.try_lock(),
-        Err(fs::TryLockError::WouldBlock)
+        codex_file_lock::try_lock(&process_lock),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
     ));
     assert_eq!(approvals[0].turn_id, approvals[1].turn_id);
     approvals.sort_by_key(|approval| approval.command[1].clone());
@@ -1611,12 +1611,12 @@ PY"#
     wait_for_completion_without_network_prompt(&test).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match process_lock.try_lock() {
+            match codex_file_lock::try_lock(&process_lock) {
                 Ok(()) => return Ok(()),
-                Err(fs::TryLockError::WouldBlock) => {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                Err(fs::TryLockError::Error(error)) => return Err(error),
+                Err(error) => return Err(error),
             }
         }
     })

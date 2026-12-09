@@ -539,13 +539,13 @@ async fn index_lock_survives_cancellation_and_times_out_without_writing() -> std
         .read(true)
         .write(true)
         .open(home.path().join(SESSION_INDEX_LOCK_FILE))?;
-    let file_lock_is_held = match independent_file.try_lock() {
+    let file_lock_is_held = match codex_file_lock::try_lock(&independent_file) {
         Ok(()) => {
-            independent_file.unlock()?;
+            codex_file_lock::unlock(&independent_file)?;
             false
         }
-        Err(std::fs::TryLockError::WouldBlock) => true,
-        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+        Err(error) => return Err(error),
     };
     resume_tx.send(()).unwrap();
     with_session_index_lock(home.path(), || Ok(())).await?;
@@ -553,8 +553,7 @@ async fn index_lock_survives_cancellation_and_times_out_without_writing() -> std
         file_lock_is_held,
         "cancellation released a running index mutation's lock"
     );
-    independent_file
-        .try_lock()
+    codex_file_lock::try_lock(&independent_file)
         .expect("the completed mutation must release its file lock");
     // A busy file lock must not allow an append to run without ownership.
     let error = append_thread_name(home.path(), ThreadId::new(), "blocked")

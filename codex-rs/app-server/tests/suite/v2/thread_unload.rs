@@ -57,7 +57,7 @@ async fn idle_unload_finishes_while_writer_coordination_is_locked() -> Result<()
         .read(true)
         .write(true)
         .open(home.path().join("thread-writer-locks/.coordination.lock"))?;
-    coordination_lock.lock()?;
+    codex_file_lock::lock(&coordination_lock)?;
     let unsubscribed: ThreadUnsubscribeResponse = client
         .request(|request_id| ClientRequest::ThreadUnsubscribe {
             request_id,

@@ -89,7 +89,7 @@ fn janitor_skips_dirs_with_open_lock_before_the_owner_locks_it() -> io::Result<(
     janitor_cleanup(root.path())?;
 
     assert!(dir.is_dir());
-    lock_file.try_lock()?;
+    codex_file_lock::try_lock(&lock_file)?;
     drop(lock_file);
 
     janitor_cleanup(root.path())?;

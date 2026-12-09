@@ -783,7 +783,7 @@ async fn managed_rpc_persists_unless_daemon_lock_is_busy() -> Result<()> {
         .read(true)
         .write(true)
         .open(settings_file.with_file_name("daemon.lock"))?;
-    lock.lock()?;
+    codex_file_lock::lock(&lock)?;
     request(
         &mut client,
         /*id*/ 6,
