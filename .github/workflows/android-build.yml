@@ -44,9 +44,10 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt,rust-src
-          rustup target add aarch64-linux-android --toolchain 1.95.0
-          rustup default 1.95.0
+          CHANNEL=$(awk -F'"' '/^channel/{print $2}' codex-rs/rust-toolchain.toml)
+          rustup toolchain install "$CHANNEL" --profile minimal --component clippy,rustfmt,rust-src
+          rustup target add aarch64-linux-android --toolchain "$CHANNEL"
+          rustup default "$CHANNEL"
           rustc -vV
 
       - name: Setup NDK
