@@ -53,6 +53,62 @@ fn live_palette_requires_a_supported_direct_local_terminal() {
 }
 
 #[test]
+fn kitty_graphics_probe_detects_local_termux_without_overriding_known_protocols() {
+    const CHILD: &str = "CODEX_TEST_KITTY_GRAPHICS_PROBE_CASE";
+    let termux = ("TERMUX_VERSION", "0.118.3.64");
+    let cases = [
+        (&[][..], false),
+        (&[("TERM", "xterm-256color")], false),
+        (&[("TERMUX_VERSION", ""), ("TERM", "xterm-256color")], false),
+        (&[termux, ("TERM", "xterm-256color")], true),
+        (&[termux, ("TERM_PROGRAM", "ZeroTermux")], true),
+        (&[termux, ("TMUX", "test")], false),
+        (&[termux, ("TMUX_PANE", "%1")], false),
+        (&[termux, ("ZELLIJ", "test")], false),
+        (&[termux, ("STY", "test")], false),
+        (&[termux, ("TERM", "screen-256color")], false),
+        (&[termux, ("TERM", "tmux-256color")], false),
+        (&[termux, ("TERM", "dumb")], false),
+        (&[termux, ("SSH_CONNECTION", "test")], false),
+        (&[termux, ("SSH_TTY", "/dev/pts/1")], false),
+        (&[termux, ("TERM_PROGRAM", "kitty")], false),
+        (&[termux, ("KITTY_WINDOW_ID", "1")], false),
+        (&[termux, ("WEZTERM_VERSION", "test")], false),
+        (&[termux, ("TERM_PROGRAM", "WindowsTerminal")], false),
+        (&[termux, ("TERM", "foot")], false),
+        (&[("TERM_PROGRAM", "herdr")], true),
+        (&[("TERM_PROGRAM", "herdr"), ("TMUX", "test")], false),
+        (&[("TERM_PROGRAM", "herdr"), ("ZELLIJ", "test")], false),
+    ];
+
+    if let Ok(index) = std::env::var(CHILD) {
+        let (_, expected) = cases[index.parse::<usize>().unwrap()];
+        assert_eq!(super::should_probe_kitty_graphics(), expected);
+        return;
+    }
+
+    // Each process must detect its own environment because terminal identity is cached.
+    for (index, (env, _)) in cases.into_iter().enumerate() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal_capabilities::tests::kitty_graphics_probe_detects_local_termux_without_overriding_known_protocols",
+            ])
+            .env_clear()
+            .env(CHILD, index.to_string())
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{env:?}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[test]
 fn wsl_image_hint_avoids_altgr_when_the_terminal_probe_is_inconclusive() {
     use super::keyboard_modes::VscodeDetection;
     use crate::key_hint;

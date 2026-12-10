@@ -167,7 +167,23 @@ pub(crate) fn should_probe_inline_screen() -> bool {
 #[cfg(unix)]
 pub(crate) fn should_probe_kitty_graphics() -> bool {
     let info = terminal_info();
-    info.multiplexer.is_none() && info.term_program.as_deref() == Some("herdr")
+    if info.multiplexer.is_some() {
+        return false;
+    }
+    if info.term_program.as_deref() == Some("herdr") {
+        return true;
+    }
+
+    // Termux forks can support Kitty graphics while still advertising xterm-256color.
+    // Query them when the environment does not already identify an image protocol.
+    std::env::var_os("TERMUX_VERSION").is_some_and(|version| !version.is_empty())
+        && !screen_active()
+        && is_direct_local_terminal(
+            &info,
+            std::env::var("TERM").ok().as_deref(),
+            is_ssh_session(),
+        )
+        && images::detect_pet_image_support().protocol().is_none()
 }
 
 pub(crate) fn needs_session_polling(info: &TerminalInfo) -> bool {
