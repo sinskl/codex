@@ -29,6 +29,12 @@ pub enum UpdateAction {
 impl UpdateAction {
     #[cfg(any(not(debug_assertions), test))]
     pub(crate) fn from_install_context(context: &InstallContext) -> Option<Self> {
+        // Termux installs are not the standalone Unix layout the upstream installer
+        // manages; running it would replace the running binary with an incompatible
+        // glibc/musl build. Updates on Android are the package manager's job.
+        if cfg!(target_os = "android") {
+            return None;
+        }
         match &context.method {
             InstallMethod::Npm => Some(UpdateAction::NpmGlobalLatest),
             InstallMethod::Bun => Some(UpdateAction::BunGlobalLatest),
@@ -95,6 +101,14 @@ mod tests {
         let native_release_dir =
             AbsolutePathBuf::from_absolute_path(std::env::temp_dir().join("native-release"))
                 .expect("temp dir path should be absolute");
+        // Termux never runs the upstream installer, so every method maps to no action.
+        let expected = |action: UpdateAction| {
+            if cfg!(target_os = "android") {
+                None
+            } else {
+                Some(action)
+            }
+        };
 
         assert_eq!(
             UpdateAction::from_install_context(&InstallContext {
@@ -108,28 +122,28 @@ mod tests {
                 method: InstallMethod::Npm,
                 package_layout: None,
             }),
-            Some(UpdateAction::NpmGlobalLatest)
+            expected(UpdateAction::NpmGlobalLatest)
         );
         assert_eq!(
             UpdateAction::from_install_context(&InstallContext {
                 method: InstallMethod::Bun,
                 package_layout: None,
             }),
-            Some(UpdateAction::BunGlobalLatest)
+            expected(UpdateAction::BunGlobalLatest)
         );
         assert_eq!(
             UpdateAction::from_install_context(&InstallContext {
                 method: InstallMethod::Pnpm,
                 package_layout: None,
             }),
-            Some(UpdateAction::PnpmGlobalLatest)
+            expected(UpdateAction::PnpmGlobalLatest)
         );
         assert_eq!(
             UpdateAction::from_install_context(&InstallContext {
                 method: InstallMethod::Brew,
                 package_layout: None,
             }),
-            Some(UpdateAction::BrewUpgrade)
+            expected(UpdateAction::BrewUpgrade)
         );
         assert_eq!(
             UpdateAction::from_install_context(&InstallContext {
@@ -140,7 +154,7 @@ mod tests {
                 },
                 package_layout: None,
             }),
-            Some(UpdateAction::StandaloneUnix)
+            expected(UpdateAction::StandaloneUnix)
         );
         assert_eq!(
             UpdateAction::from_install_context(&InstallContext {
@@ -151,7 +165,7 @@ mod tests {
                 },
                 package_layout: None,
             }),
-            Some(UpdateAction::StandaloneWindows)
+            expected(UpdateAction::StandaloneWindows)
         );
     }
 
@@ -171,7 +185,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn standalone_unix_update_fails_when_installer_download_fails() {
         let (command, args) = UpdateAction::StandaloneUnix.command_args();

@@ -12,7 +12,13 @@ use std::path::PathBuf;
 /// Returns the fixed executor-local directory that every sandbox must hide.
 pub fn shared_daemon_socket_directory() -> io::Result<PathBuf> {
     // Resolve the system alias /tmp -> /private/tmp on macOS.
-    let temporary_root = fs::canonicalize("/tmp")?;
+    let temporary_root = match fs::canonicalize("/tmp") {
+        Ok(root) => root,
+        // Android/Termux maps /tmp to a directory the app UID cannot write, so fall
+        // back to the process temporary directory ($TMPDIR) there and elsewhere.
+        Err(_) if cfg!(target_os = "android") => fs::canonicalize(std::env::temp_dir())?,
+        Err(error) => return Err(error),
+    };
     let uid = unsafe { libc::geteuid() };
     Ok(temporary_root.join(format!("codex-daemon-{uid}")))
 }

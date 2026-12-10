@@ -336,7 +336,14 @@ pub async fn update(
     update_loop::request_manual_update(&daemon, http_client_factory).await
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(target_os = "android")]
+fn ensure_supported_platform() -> Result<()> {
+    Err(anyhow!(
+        "codex app-server daemon is not supported on Android/Termux; run sessions in-process (--no-daemon)"
+    ))
+}
+
+#[cfg(all(any(unix, windows), not(target_os = "android")))]
 fn ensure_supported_platform() -> Result<()> {
     Ok(())
 }

@@ -364,7 +364,20 @@ fn protected_socket_path(rendezvous_path: &Path) -> IoResult<std::path::PathBuf>
     })?;
     let path = std::fs::canonicalize(parent)?.join(name);
     let hash = Sha256::digest(path.as_os_str().as_bytes());
-    Ok(codex_uds::shared_daemon_socket_directory()?.join(format!("{hash:x}")))
+    // Keep the physical socket name short: the rendezvous root can already be long
+    // (for example Termux's $TMPDIR), and sun_path is limited to 108 bytes on Unix.
+    // 128 bits of the digest is ample collision resistance for a per-host alias.
+    let short_hash = hex_lower(&hash[..16]);
+    Ok(codex_uds::shared_daemon_socket_directory()?.join(short_hash))
+}
+
+#[cfg(unix)]
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 pub struct AppServerStartupLock {

@@ -633,7 +633,14 @@ pub(crate) fn configure_child_terminal() -> std::io::Result<()> {
         // stderr point at clones of the same slave device.
         #[allow(clippy::cast_lossless)]
         if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            // Android/bionic can report EPERM or ENOTTY when the child already
+            // inherits a controlling terminal; the PTY slave is still usable.
+            let tolerated = cfg!(target_os = "android")
+                && matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::ENOTTY));
+            if !tolerated {
+                return Err(error);
+            }
         }
     }
     Ok(())

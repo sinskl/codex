@@ -28,6 +28,11 @@ pub fn get_upgrade_version(config: &Config) -> Option<String> {
     if !config.check_for_update_on_startup || is_source_build_version(CODEX_CLI_VERSION) {
         return None;
     }
+    // Android/Termux installs are updated through the package manager, and the
+    // upstream release artifacts are not compatible with bionic.
+    if cfg!(target_os = "android") {
+        return None;
+    }
 
     let action = update_action::get_update_action();
     let version_file = version_filepath(config);

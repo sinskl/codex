@@ -9,7 +9,7 @@
 //! - `kill_process_group_by_pid` targets the whole group (children/grandchildren)
 //! - `kill_process_group` targets a known process group ID directly
 //!   instead of a single PID.
-//! - `set_parent_death_signal` (Linux only) arranges for the child to receive a
+//! - `set_parent_death_signal` (Linux/Android) arranges for the child to receive a
 //!   `SIGTERM` when the parent exits, and re-checks the parent PID to avoid
 //!   races during fork/exec.
 //!
@@ -24,7 +24,7 @@ use tokio::process::Child;
 
 pub const CANCELLATION_TERMINATION_GRACE_PERIOD: Duration = Duration::from_millis(50);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 /// Ensure the child receives SIGTERM when the original parent dies.
 ///
 /// This should run in `pre_exec` and uses `parent_pid` captured before spawn to
@@ -43,8 +43,8 @@ pub fn set_parent_death_signal(parent_pid: libc::pid_t) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-/// No-op on non-Linux platforms.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// No-op on platforms without `PR_SET_PDEATHSIG`.
 pub fn set_parent_death_signal(_parent_pid: i32) -> io::Result<()> {
     Ok(())
 }

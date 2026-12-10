@@ -60,7 +60,7 @@ fn executable_in_directories(name: &str, directories: &[PathBuf]) -> Option<Path
 
 #[cfg(unix)]
 fn installation_roots() -> Vec<PathBuf> {
-    [
+    let roots = [
         "/usr/bin",
         "/bin",
         "/usr/sbin",
@@ -72,10 +72,22 @@ fn installation_roots() -> Vec<PathBuf> {
         "/Applications/Xcode.app/Contents/Developer",
         "/nix/store",
         "/mnt/c/Windows/System32",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect()
+    ];
+    let mut roots = roots.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+    // Termux installs everything under $PREFIX (for example
+    // /data/data/com.termux/files/usr), which is not one of the conventional roots.
+    if let Some(prefix) = termux_prefix() {
+        roots.push(prefix.join("bin"));
+        roots.push(prefix);
+    }
+    roots
+}
+
+#[cfg(unix)]
+fn termux_prefix() -> Option<PathBuf> {
+    std::env::var_os("PREFIX")
+        .filter(|prefix| !prefix.is_empty())
+        .map(PathBuf::from)
 }
 
 enum ExecutableScope {
@@ -102,7 +114,8 @@ fn system_directories(scope: ExecutableScope) -> Vec<PathBuf> {
         "/sbin",
     ]
     .into_iter()
-    .map(PathBuf::from);
+    .map(PathBuf::from)
+    .chain(termux_prefix().map(|prefix| prefix.join("bin")));
     #[cfg(target_os = "linux")]
     let directories = directories.chain(
         (matches!(scope, ExecutableScope::All) && crate::is_wsl())
