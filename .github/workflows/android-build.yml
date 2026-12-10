@@ -4,15 +4,43 @@ on:
   # 只保留手动触发：这个构建要编译 V8，每次约 50 分钟；
   # fork 上高频 push 触发会被 GitHub 按 Actions 用量节流。
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Override the stamped Codex version (default: latest upstream pre-release)"
+        required: false
+        type: string
 
 jobs:
   build-android:
     runs-on: ubuntu-latest
     timeout-minutes: 240
-    env:
-      CODEX_PACKAGE_VERSION: "0.170.0-alpha.4"
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve Codex package version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_OVERRIDE: ${{ inputs.version }}
+          UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'openai/codex' }}
+        run: |
+          set -euo pipefail
+          version="$VERSION_OVERRIDE"
+          if [ -z "$version" ]; then
+            # Newest upstream pre-release tag (rust-vX.Y.Z[-suffix]); fall back to the
+            # newest stable release when no pre-release exists.
+            version=$(gh release list --repo "$UPSTREAM_REPO" --limit 100 \
+              --json tagName,isPrerelease,isLatest \
+              --jq '[.[] | select(.tagName | startswith("rust-v"))] | (map(select(.isPrerelease)) + map(select(.isLatest)) | first // .[0]) | .tagName' \
+              | sed 's/^rust-v//')
+          fi
+          if [ -z "$version" ] || [ "$version" = "null" ]; then
+            echo "::error::could not resolve a Codex version; pass the version input"
+            exit 1
+          fi
+          echo "Using Codex version: $version"
+          echo "CODEX_PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Stamp Codex package version
         run: |
