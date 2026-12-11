@@ -303,6 +303,8 @@ jobs:
       - name: Cargo build
         working-directory: codex-rs
         env:
+          # Cargo also passes this limit to V8's Ninja build through NUM_JOBS.
+          CARGO_BUILD_JOBS: "2"
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang
           CARGO_BUILD_TARGET: aarch64-linux-android
           CC_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang
@@ -321,7 +323,25 @@ jobs:
           BINDGEN_EXTRA_CLANG_ARGS: >-
             --target=aarch64-linux-android28
             --sysroot=${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/sysroot
-        run: cargo build -p codex-cli -p codex-code-mode-host --release
+        run: |
+          log_resources() {
+            date -u '+Resource snapshot: %Y-%m-%dT%H:%M:%SZ'
+            free -h
+            df -h .
+            ps -eo pid,ppid,comm,rss,pcpu --sort=-rss | awk 'NR <= 11'
+          }
+
+          echo "Build jobs: $CARGO_BUILD_JOBS; available CPUs: $(nproc)"
+          log_resources
+          (
+            while sleep 60; do
+              log_resources
+            done
+          ) &
+          resource_monitor_pid=$!
+          trap 'kill "$resource_monitor_pid" 2>/dev/null || true' EXIT
+
+          cargo build -p codex-cli -p codex-code-mode-host --release
 
       - name: Save V8 build cache (runs even on failure)
         if: always()
